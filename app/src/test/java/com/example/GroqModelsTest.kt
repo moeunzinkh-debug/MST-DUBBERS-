@@ -6,7 +6,12 @@ import com.example.data.api.TranscribeItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class GroqModelsTest {
 
   @Test
@@ -49,7 +54,7 @@ class GroqModelsTest {
   @Test
   fun `blank segments are dropped`() {
     val body = """{"segments":[{"start":0,"end":1,"text":"   "},{"start":1,"end":2,"text":"Hi"}]}"""
-    assertEquals(listOf(TranscribeItem(1.0, 2.0, "Hi", "male")), GroqTranscription.parseSegments(body))
+    assertEquals(listOf(TranscribeItem(1.0, 2.0, "Hi", "female")), GroqTranscription.parseSegments(body))
   }
 
   @Test

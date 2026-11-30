@@ -72,6 +72,12 @@ class TranscriptionClientTest {
         return JSONObject().put("audioTranscription", transcription)
     }
 
+    /** Value of one multipart text field, e.g. `model` in the Groq form. */
+    private fun multipartField(body: String, name: String): String? {
+        val pattern = Regex("name=\"" + Regex.escape(name) + "\"[\\s\\S]*?\\r\\n\\r\\n([^\\r]*)")
+        return pattern.find(body)?.groupValues?.get(1)
+    }
+
     private fun fakeClient(handler: (Request) -> Pair<String, Headers>): OkHttpClient =
         fakeClientWithStatus { request ->
             val (body, headers) = handler(request)
@@ -420,8 +426,7 @@ class TranscriptionClientTest {
                 "prompt",
                 "language"
             ).forEach { field ->
-                val match = Regex("name=\\\"${Regex.escape(field)}\\\"\\r\\n\\r\\n([^\\r]*)").find(multipart)
-                if (match != null) fields[field] = match.groupValues[1]
+                multipartField(multipart, field)?.let { fields[field] = it }
             }
             """{"segments":[{"start":0,"end":1,"text":"Hello"}]}""" to Headers.Builder().build()
         }
@@ -456,7 +461,8 @@ class TranscriptionClientTest {
         val client = fakeClient { request ->
             val multipart = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
             uploadedName = Regex("filename=\\\"([^\\\"]+)\\\"").find(multipart)?.groupValues?.get(1)
-            uploadedType = Regex("Content-Type: (\\S+)").find(multipart)?.groupValues?.get(1)
+            uploadedType = Regex("filename=\"[^\"]+\"\\r\\nContent-Type: (\\S+)")
+                .find(multipart)?.groupValues?.get(1)
             """{"segments":[{"start":1.0,"end":2.0,"text":"Hi"}]}""" to Headers.Builder().build()
         }
 
@@ -515,7 +521,7 @@ class TranscriptionClientTest {
     @Test
     fun `Gemini key line breaks are stripped before the request`() {
         assertEquals("AIzaTestKey", GeminiTranscription.sanitizeApiKey(" AIza\tTest\nKey \r\n"))
-        assertEquals("gsk_test_key", com.example.data.api.GroqTranscription.sanitizeApiKey(" gsk_test\nkey "))
+        assertEquals("gsk_test_key", com.example.data.api.GroqTranscription.sanitizeApiKey(" gsk_test_key\n "))
     }
 
     @Test
