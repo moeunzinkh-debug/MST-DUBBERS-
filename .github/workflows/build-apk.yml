@@ -162,6 +162,10 @@ jobs:
         if: always() && matrix.variant == 'test'
         run: python3 .github/scripts/test_summary.py
 
+      - name: Reveal failures (temporary)
+        if: failure() && matrix.variant == 'test'
+        run: python3 .github/scripts/reveal_failures.py || true
+
       - name: Collect and verify APK
         id: apk
         if: matrix.variant != 'test'
