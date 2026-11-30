@@ -75,7 +75,7 @@ class DubberViewModel(application: Application) : AndroidViewModel(application) 
     private val transcriptionClient = TranscriptionClient(
         geminiKeyProvider = { settingsRepository.settings.value.apiKey },
         groqKeyProvider = { settingsRepository.settings.value.groqApiKey },
-        geminiModelProvider = { settingsRepository.settings.value.geminiModel }
+        groqModelProvider = { settingsRepository.settings.value.groqModel }
     )
 
     private val translationClient = TranslationClient(
@@ -194,6 +194,12 @@ class DubberViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    /** Restores the vendor defaults for both transcription engines; API keys are kept. */
+    fun resetSettingsToDefaults() {
+        settingsRepository.resetToDefaults()
+        showToast("Settings reset to default (Gemini & Groq)")
     }
 
     fun clearCache() {

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Male
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Visibility
@@ -75,6 +76,8 @@ import androidx.compose.ui.unit.sp
 import com.example.data.AppSettings
 import com.example.data.SettingsRepository
 import com.example.data.api.GeminiModels
+import com.example.data.api.GeminiTranscription
+import com.example.data.api.GroqModels
 import com.example.data.api.SeaLionModelOption
 import com.example.data.api.SeaLionModels
 import com.example.data.db.SegmentEntity
@@ -101,11 +104,13 @@ fun SettingsSheet(
     settings: AppSettings,
     onDismiss: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
+    onResetToDefaults: () -> Unit,
     onClearCache: () -> Unit
 ) {
     var apiKeyText by remember { mutableStateOf(settings.apiKey) }
     var selectedGeminiModel by remember { mutableStateOf(GeminiModels.resolve(settings.geminiModel)) }
     var groqApiKeyText by remember { mutableStateOf(settings.groqApiKey) }
+    var selectedGroqModel by remember { mutableStateOf(GroqModels.resolve(settings.groqModel)) }
     var sealionApiKeyText by remember { mutableStateOf(settings.sealionApiKey) }
     var selectedSeaLionModel by remember { mutableStateOf(SeaLionModels.resolve(settings.sealionModel)) }
     var sealionUrlText by remember { mutableStateOf(settings.sealionUrl) }
@@ -127,6 +132,7 @@ fun SettingsSheet(
     var showKey by remember { mutableStateOf(false) }
     var langDropdownExpanded by remember { mutableStateOf(false) }
     var geminiModelDropdownExpanded by remember { mutableStateOf(false) }
+    var groqModelDropdownExpanded by remember { mutableStateOf(false) }
     var sealionModelDropdownExpanded by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -177,11 +183,57 @@ fun SettingsSheet(
                     }
                 }
             }
+            // Whisper model (Groq)
+            if (transcriptionEngine == "groq_whisper") {
+                Spacer(modifier = Modifier.height(8.dp))
+                ExposedDropdownMenuBox(
+                    expanded = groqModelDropdownExpanded,
+                    onExpandedChange = { groqModelDropdownExpanded = it }
+                ) {
+                    OutlinedTextField(
+                        value = GroqModels.labelFor(selectedGroqModel),
+                        onValueChange = {},
+                        readOnly = true,
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Default.GraphicEq, contentDescription = null, tint = SkyAccent)
+                        },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = groqModelDropdownExpanded) },
+                        supportingText = {
+                            Text("Groq's documented Whisper model", color = DarkMuted, fontSize = 11.sp)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, true)
+                            .testTag("groq_model_dropdown"),
+                        colors = defaultTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    ExposedDropdownMenu(
+                        expanded = groqModelDropdownExpanded,
+                        onDismissRequest = { groqModelDropdownExpanded = false },
+                        modifier = Modifier.background(DarkCard)
+                    ) {
+                        listOf(GroqModels.WHISPER_LARGE_V3, GroqModels.WHISPER_LARGE_V3_TURBO).forEach { id ->
+                            val isSelected = id == selectedGroqModel
+                            DropdownMenuItem(
+                                text = { Text(GroqModels.labelFor(id), color = if (isSelected) SkyAccent else DarkFg) },
+                                onClick = {
+                                    selectedGroqModel = id
+                                    groqModelDropdownExpanded = false
+                                },
+                                modifier = Modifier.testTag("groq_model_option_$id")
+                            )
+                        }
+                    }
+                }
+            }
+
             Text(
                 text = if (transcriptionEngine == "groq_whisper") {
-                    "Large videos use extracted audio with Groq's 25 MB API limit."
+                    "Groq Whisper stock request (25 MB limit). Extracted audio is uploaded."
                 } else {
-                    "Gemini transcribes extracted audio for faster results (up to 2 GB)."
+                    "Gemini speech-to-text (${GeminiTranscription.MODEL}), up to 2 GB."
                 },
                 color = DarkMuted,
                 fontSize = 11.sp,
@@ -532,6 +584,60 @@ fun SettingsSheet(
                 Text("Clean", color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Reset to default (vendor defaults, API keys kept)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DarkCard)
+                    .border(1.dp, DarkLine, RoundedCornerShape(12.dp))
+                    .clickable {
+                        val defaults = AppSettings(
+                            apiKey = apiKeyText,
+                            groqApiKey = groqApiKeyText,
+                            sealionApiKey = sealionApiKeyText,
+                            customApiKey = customKeyText
+                        )
+                        apiKeyText = defaults.apiKey
+                        groqApiKeyText = defaults.groqApiKey
+                        sealionApiKeyText = defaults.sealionApiKey
+                        customKeyText = defaults.customApiKey
+                        selectedGeminiModel = defaults.geminiModel
+                        selectedGroqModel = defaults.groqModel
+                        selectedSeaLionModel = defaults.sealionModel
+                        sealionUrlText = defaults.sealionUrl
+                        transcriptionEngine = defaults.transcriptionEngine
+                        translationEngine = defaults.translationEngine
+                        customNameText = defaults.customApiName
+                        customUrlText = defaults.customApiUrl
+                        customModelText = defaults.customApiModel
+                        ttsServerUrlText = defaults.ttsServerUrl
+                        selectedLanguage = defaults.language
+                        selectedFemaleVoice = defaults.femaleVoice
+                        selectedMaleVoice = defaults.maleVoice
+                        styleText = defaults.style
+                        // Persist immediately so Gemini and Groq both run on vendor defaults even
+                        // if the user leaves the sheet without tapping "Save Settings".
+                        onResetToDefaults()
+                    }
+                    .padding(14.dp)
+                    .testTag("reset_settings_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(imageVector = Icons.Default.RestartAlt, contentDescription = "Reset", tint = SkyAccent)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text("Reset to default", color = DarkFg, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text("Restore Gemini & Groq defaults, keep API keys", color = DarkMuted, fontSize = 12.sp)
+                    }
+                }
+                Text("Reset", color = SkyAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
 
             // 6. About Section (with exact Khmer text)
@@ -573,6 +679,7 @@ fun SettingsSheet(
                             sealionModel = selectedSeaLionModel,
                             sealionUrl = sealionUrlText,
                             transcriptionEngine = transcriptionEngine,
+                            groqModel = selectedGroqModel,
                             translationEngine = translationEngine,
                             customApiName = customNameText,
                             customApiUrl = customUrlText,
