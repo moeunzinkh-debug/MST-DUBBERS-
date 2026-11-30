@@ -250,10 +250,9 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * Restores the vendor defaults the app ships with: Gemini for transcription and translation,
-     * the default Gemini / SEA-LION / Whisper models, Google's transcription endpoint, and the
-     * default dubbing language and voices. API keys are left untouched so the user does not have
-     * to paste them again.
+     * Restores the defaults the app ships with: Gemini for transcription and translation, the
+     * default Gemini / SEA-LION / Whisper models, and the default language, voices, text style and
+     * audio mix. Only the API keys are kept, so the user does not have to paste them again.
      */
     fun resetToDefaults(): AppSettings {
         val current = _settings.value

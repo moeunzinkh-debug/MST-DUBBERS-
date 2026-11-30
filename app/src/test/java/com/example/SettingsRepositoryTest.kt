@@ -59,8 +59,10 @@ class SettingsRepositoryTest {
     // Keys survive a reset so the user does not have to paste them again.
     assertEquals("gemini-key", reset.apiKey)
     assertEquals("groq-key", reset.groqApiKey)
-    // Audio preferences are left alone.
-    assertEquals(3, reset.fitIndex)
+    // Audio mix/timing preferences are part of the default too.
+    assertEquals(2, reset.fitIndex)
+    assertEquals(1.0f, reset.originalVolume, 0.0001f)
+    assertEquals(1.0f, reset.dubVolume, 0.0001f)
   }
 
   @Test
