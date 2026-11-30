@@ -845,6 +845,9 @@ fun EditorScreen(
             onSaveSettings = { updated ->
                 viewModel.settingsRepository.saveSettings(updated)
             },
+            onResetToDefaults = {
+                viewModel.resetSettingsToDefaults()
+            },
             onClearCache = {
                 viewModel.clearCache()
             }

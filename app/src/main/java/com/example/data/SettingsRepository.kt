@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.BuildConfig
 import com.example.data.api.GeminiModels
+import com.example.data.api.GroqModels
 import com.example.data.api.SeaLionModels
 import com.example.media.BlurRegion
 import com.example.media.BlurSettings
@@ -23,6 +24,7 @@ data class AppSettings(
     val sealionApiKey: String = "",
     val sealionModel: String = SeaLionModels.DEFAULT, // see SeaLionModels.OPTIONS (Gemma SEA-LION v4 27B)
     val sealionUrl: String = "https://api.sea-lion.ai/v1/",
+    val groqModel: String = GroqModels.DEFAULT, // see GroqModels (Whisper Large v3)
     val transcriptionEngine: String = "gemini", // "gemini" or "groq_whisper"
     val translationEngine: String = "gemini", // "gemini", "sealion", or "custom"
     val customApiName: String = "",
@@ -135,6 +137,7 @@ class SettingsRepository(private val context: Context) {
             sealionApiKey = prefs.getString("sealion_api_key", "") ?: "",
             sealionModel = SeaLionModels.resolve(prefs.getString("sealion_model", SeaLionModels.DEFAULT)),
             sealionUrl = prefs.getString("sealion_url", "https://api.sea-lion.ai/v1/") ?: "https://api.sea-lion.ai/v1/",
+            groqModel = GroqModels.resolve(prefs.getString("groq_model", GroqModels.DEFAULT)),
             transcriptionEngine = prefs.getString("transcription_engine", "gemini") ?: "gemini",
             translationEngine = prefs.getString("translation_engine", "gemini") ?: "gemini",
             customApiName = prefs.getString("custom_api_name", "") ?: "",
@@ -164,6 +167,7 @@ class SettingsRepository(private val context: Context) {
             .putString("sealion_api_key", updated.sealionApiKey.trim())
             .putString("sealion_model", SeaLionModels.resolve(updated.sealionModel))
             .putString("sealion_url", updated.sealionUrl.trim())
+            .putString("groq_model", GroqModels.resolve(updated.groqModel))
             .putString("transcription_engine", updated.transcriptionEngine)
             .putString("translation_engine", updated.translationEngine)
             .putString("custom_api_name", updated.customApiName.trim())
@@ -190,6 +194,7 @@ class SettingsRepository(private val context: Context) {
         sealionModel: String = _settings.value.sealionModel,
         sealionUrl: String = _settings.value.sealionUrl,
         transcriptionEngine: String,
+        groqModel: String = _settings.value.groqModel,
         translationEngine: String,
         customApiName: String,
         customApiUrl: String,
@@ -208,6 +213,7 @@ class SettingsRepository(private val context: Context) {
             .putString("sealion_api_key", sealionApiKey.trim())
             .putString("sealion_model", SeaLionModels.resolve(sealionModel))
             .putString("sealion_url", sealionUrl.trim())
+            .putString("groq_model", GroqModels.resolve(groqModel))
             .putString("transcription_engine", transcriptionEngine)
             .putString("translation_engine", translationEngine)
             .putString("custom_api_name", customApiName.trim())
@@ -229,6 +235,7 @@ class SettingsRepository(private val context: Context) {
             sealionModel = SeaLionModels.resolve(sealionModel),
             sealionUrl = sealionUrl.trim(),
             transcriptionEngine = transcriptionEngine,
+            groqModel = GroqModels.resolve(groqModel),
             translationEngine = translationEngine,
             customApiName = customApiName.trim(),
             customApiUrl = customApiUrl.trim(),
@@ -240,6 +247,32 @@ class SettingsRepository(private val context: Context) {
             maleVoice = maleVoice,
             style = style
         )
+    }
+
+    /**
+     * Restores the vendor defaults the app ships with: Gemini for transcription and translation,
+     * the default Gemini / SEA-LION / Whisper models, Google's transcription endpoint, and the
+     * default dubbing language and voices. API keys are left untouched so the user does not have
+     * to paste them again.
+     */
+    fun resetToDefaults(): AppSettings {
+        val current = _settings.value
+        val defaults = AppSettings(
+            apiKey = current.apiKey,
+            groqApiKey = current.groqApiKey,
+            sealionApiKey = current.sealionApiKey,
+            customApiKey = current.customApiKey
+        )
+        saveSettings(defaults)
+        prefs.edit()
+            .putInt("fit_index", defaults.fitIndex)
+            .putFloat("original_volume", defaults.originalVolume)
+            .putFloat("dub_volume", defaults.dubVolume)
+            .putBoolean("dub_enabled", defaults.dubEnabled)
+            .putBoolean("show_subtitles", defaults.showSubtitles)
+            .apply()
+        _settings.value = defaults
+        return defaults
     }
 
     fun updateFitIndex(index: Int) {

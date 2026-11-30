@@ -11,39 +11,54 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
+import kotlin.math.max
 
 private const val DEFAULT_GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/"
 
-private fun buildDefaultTranscriptionHttpClient(): OkHttpClient = OkHttpClient.Builder()
+internal fun buildDefaultTranscriptionHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(90, TimeUnit.SECONDS)
     .readTimeout(10, TimeUnit.MINUTES)
     .writeTimeout(30, TimeUnit.MINUTES)
     .build()
 
 /**
- * Transcribes local videos using Gemini or Groq Whisper.
+ * Transcribes local videos with the vendors' own speech-to-text APIs.
  *
- * Gemini receives the video's compressed audio track instead of its high-bitrate video frames.
- * Small audio tracks are sent inline; larger ones use Gemini's resumable Files API and stream from
- * disk, avoiding loading hundreds of megabytes into memory.
+ * - **Gemini** uses Google's documented transcription endpoint (`gemini-3.5-transcribe`) with its
+ *   default config — no prompt, no tuning — and gets word timings plus speaker labels back. The
+ *   app only groups those into subtitle cues. Audio longer than the model's 30-minute
+ *   transcription window is sent as consecutive windows, so a full movie is not truncated.
+ * - **Groq** sends Whisper the stock request from Groq's docs (documented model, format,
+ *   granularity and temperature only).
+ *
+ * Both engines receive the video's compressed audio track instead of its video frames. Small
+ * tracks are sent inline; larger ones use Gemini's resumable Files API and stream from disk,
+ * avoiding loading hundreds of megabytes into memory.
  */
 class TranscriptionClient(
     private val geminiKeyProvider: () -> String,
     private val groqKeyProvider: () -> String,
+    // Kept for existing callers; transcription always uses Gemini's speech-to-text model.
     private val geminiModelProvider: () -> String = { GeminiModels.DEFAULT },
+    private val groqModelProvider: () -> String = { GroqModels.DEFAULT },
     geminiApiBaseUrl: String = DEFAULT_GEMINI_API_ROOT,
     private val client: OkHttpClient = buildDefaultTranscriptionHttpClient(),
-    private val audioTrackExtractor: (File) -> File = { AudioTrackExtractor.extractAudioTrack(it) }
+    private val audioTrackExtractor: (File) -> File = { AudioTrackExtractor.extractAudioTrack(it) },
+    private val mediaDurationProvider: (File) -> Double = { readMediaDurationSeconds(it) }
 ) {
     private val geminiApiRoot: HttpUrl = (geminiApiBaseUrl.trimEnd('/') + "/").toHttpUrl()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    /**
+     * Transcription always uses Google's speech-to-text model ([GeminiTranscription.MODEL]).
+     * The Gemini model picked in Settings applies to translation only.
+     */
     suspend fun transcribe(
         videoFile: File,
         mimeType: String = "video/mp4",
@@ -67,7 +82,7 @@ class TranscriptionClient(
         videoFile: File,
         mimeType: String
     ): List<TranscribeItem> {
-        val apiKey = geminiKeyProvider().trim()
+        val apiKey = GeminiTranscription.sanitizeApiKey(geminiKeyProvider())
         if (apiKey.isEmpty()) {
             throw IOException("Gemini API key is required. Please add it in Settings.")
         }
@@ -92,23 +107,7 @@ class TranscriptionClient(
                 if (uploadedFile != null) {
                     waitForGeminiFile(apiKey, uploadedFile)
                 }
-
-                val model = GeminiModels.resolve(geminiModelProvider())
-                val requestJson = buildTranscriptionRequest(media.file, media.mimeType, uploadedFile)
-                val request = Request.Builder()
-                    .url(geminiUrl("v1beta/models/$model:generateContent", apiKey))
-                    .post(requestJson.toString().toRequestBody(jsonMediaType))
-                    .build()
-
-                return client.newCall(request).execute().use { response ->
-                    val responseBody = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        throw IOException(
-                            "Gemini error ($model) ${response.code}: ${apiErrorMessage(responseBody) ?: responseBody}"
-                        )
-                    }
-                    parseTranscribeJson(extractCandidateText(responseBody))
-                }
+                return transcribeGeminiAudioWindows(apiKey, media, uploadedFile)
             } finally {
                 // Uploaded Files API objects count against the user's storage quota. Remove them as
                 // soon as transcription finishes; Gemini also expires files automatically after 48 hours.
@@ -119,6 +118,117 @@ class TranscriptionClient(
         } finally {
             media.temporaryFile?.delete()
         }
+    }
+
+    /**
+     * Sends the audio in windows of at most [GeminiTranscription.MAX_REQUEST_SECONDS] and merges
+     * the word timings, shifting each window by its start offset.
+     */
+    private fun transcribeGeminiAudioWindows(
+        apiKey: String,
+        media: TranscriptionMediaSource,
+        uploadedFile: UploadedGeminiFile?
+    ): List<TranscribeItem> {
+        val duration = mediaDurationProvider(media.file)
+        val windowCount = if (duration > 0.0) {
+            max(1, ceil(duration / GeminiTranscription.MAX_REQUEST_SECONDS).toInt())
+        } else {
+            1
+        }
+        val windowSeconds = if (duration > 0.0) {
+            duration / windowCount
+        } else {
+            GeminiTranscription.MAX_REQUEST_SECONDS
+        }
+
+        val cues = mutableListOf<TranscribeItem>()
+        for (index in 0 until windowCount) {
+            val windowStart = index * windowSeconds
+            val windowEnd = if (index == windowCount - 1) duration else (index + 1) * windowSeconds
+            // A single request is sent exactly as documented. Only audio longer than the model's
+            // 30-minute window is clipped, which needs the start/end offsets.
+            val responseBody = if (windowCount == 1) {
+                requestGeminiTranscription(apiKey, media, uploadedFile, null)
+            } else {
+                requestGeminiTranscription(apiKey, media, uploadedFile, windowStart to windowEnd)
+            }
+
+            val words = GeminiTranscription.parseWords(responseBody)
+                .map { it.copy(start = it.start + windowStart, end = it.end + windowStart) }
+            if (words.isNotEmpty()) {
+                cues.addAll(GeminiTranscription.toCues(words, duration))
+                continue
+            }
+
+            val text = GeminiTranscription.parseTranscriptText(responseBody)
+            if (text.isNotBlank()) {
+                val span = if (duration > 0.0) max(0.0, windowEnd - windowStart) else 0.0
+                cues.addAll(
+                    GeminiTranscription.estimateCues(text, span)
+                        .map { it.copy(start = it.start + windowStart, end = it.end + windowStart) }
+                )
+            }
+        }
+
+        return cues.sortedBy { it.start }
+    }
+
+    private fun requestGeminiTranscription(
+        apiKey: String,
+        media: TranscriptionMediaSource,
+        uploadedFile: UploadedGeminiFile?,
+        window: Pair<Double, Double>?
+    ): String {
+        val mediaPart = if (uploadedFile != null) {
+            geminiFilePart(media.mimeType, uploadedFile.uri)
+        } else {
+            geminiInlinePart(media.file, media.mimeType)
+        }
+
+        if (window != null) {
+            mediaPart.put(
+                "videoMetadata",
+                JSONObject().apply {
+                    put("startOffset", window.first.asDurationString())
+                    put("endOffset", window.second.asDurationString())
+                }
+            )
+        }
+
+        val request = Request.Builder()
+            .url(geminiUrl("v1beta/models/${GeminiTranscription.MODEL}:generateContent", apiKey))
+            .post(GeminiTranscription.buildRequest(mediaPart).toString().toRequestBody(jsonMediaType))
+            .build()
+
+        return client.newCall(request).execute().use { response ->
+            val responseBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException(
+                    "Gemini transcription error (${response.code}): " +
+                        (GeminiTranscription.errorMessage(responseBody) ?: responseBody)
+                )
+            }
+            responseBody
+        }
+    }
+
+    private fun geminiInlinePart(mediaFile: File, mimeType: String): JSONObject {
+        val base64Media = mediaFile.inputStream().use { stream ->
+            Base64.encodeToString(stream.readBytes(), Base64.NO_WRAP)
+        }
+        return JSONObject().apply {
+            put("inlineData", JSONObject().apply {
+                put("mimeType", mimeType)
+                put("data", base64Media)
+            })
+        }
+    }
+
+    private fun geminiFilePart(mimeType: String, uri: String): JSONObject = JSONObject().apply {
+        put("fileData", JSONObject().apply {
+            put("mimeType", mimeType)
+            put("fileUri", uri)
+        })
     }
 
     private fun extractAudioForGemini(videoFile: File, videoMimeType: String): TranscriptionMediaSource {
@@ -134,43 +244,6 @@ class TranscriptionClient(
             // Keep transcription working for containers/codecs Android cannot remux; Gemini can
             // still process the original video through the Files API.
             TranscriptionMediaSource(videoFile, originalMimeType)
-        }
-    }
-
-    private fun buildTranscriptionRequest(
-        mediaFile: File,
-        mimeType: String,
-        uploadedFile: UploadedGeminiFile?
-    ): JSONObject {
-        val mediaPart = if (uploadedFile != null) {
-            JSONObject().apply {
-                put("fileData", JSONObject().apply {
-                    put("mimeType", mimeType)
-                    put("fileUri", uploadedFile.uri)
-                })
-            }
-        } else {
-            val base64Media = mediaFile.inputStream().use { stream ->
-                Base64.encodeToString(stream.readBytes(), Base64.NO_WRAP)
-            }
-            JSONObject().apply {
-                put("inlineData", JSONObject().apply {
-                    put("mimeType", mimeType)
-                    put("data", base64Media)
-                })
-            }
-        }
-
-        val parts = JSONArray()
-            .put(mediaPart)
-            .put(JSONObject().put("text", TRANSCRIPTION_PROMPT))
-
-        return JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("role", "user")
-                put("parts", parts)
-            }))
-            put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
         }
     }
 
@@ -197,7 +270,7 @@ class TranscriptionClient(
             if (!response.isSuccessful) {
                 throw IOException(
                     "Gemini upload could not be started (${response.code}): " +
-                        (apiErrorMessage(responseBody) ?: responseBody)
+                        (GeminiTranscription.errorMessage(responseBody) ?: responseBody)
                 )
             }
             response.header("X-Goog-Upload-URL")
@@ -216,7 +289,7 @@ class TranscriptionClient(
             if (!response.isSuccessful) {
                 throw IOException(
                     "Gemini media upload failed (${response.code}): " +
-                        (apiErrorMessage(responseBody) ?: responseBody)
+                        (GeminiTranscription.errorMessage(responseBody) ?: responseBody)
                 )
             }
 
@@ -257,7 +330,7 @@ class TranscriptionClient(
                 if (!response.isSuccessful) {
                     throw IOException(
                         "Could not check Gemini media processing status (${response.code}): " +
-                            (apiErrorMessage(responseBody) ?: responseBody)
+                            (GeminiTranscription.errorMessage(responseBody) ?: responseBody)
                     )
                 }
                 val root = JSONObject(responseBody)
@@ -285,10 +358,14 @@ class TranscriptionClient(
             .addQueryParameter("key", apiKey)
             .build()
 
+    /**
+     * Groq's documented Whisper request: model, verbose JSON for segment timestamps, segment
+     * granularity and temperature 0. Nothing else is added or overridden.
+     */
     private suspend fun transcribeWithGroq(videoFile: File): List<TranscribeItem> {
         // Keys copied from settings/apps sometimes contain embedded line breaks. Groq API keys are
         // printable ASCII tokens; strip whitespace/control characters before putting one in a header.
-        val groqKey = groqKeyProvider().filter { it.code in 0x21..0x7E }
+        val groqKey = GroqTranscription.sanitizeApiKey(groqKeyProvider())
         if (groqKey.isEmpty()) {
             throw IOException("Groq API key is required for Whisper Large v3. Please set it in Settings.")
         }
@@ -320,12 +397,14 @@ class TranscriptionClient(
                     uploadFile.name,
                     uploadFile.asRequestBody(uploadMediaType.toMediaType())
                 )
-                .addFormDataPart("model", "whisper-large-v3")
-                .addFormDataPart("response_format", "verbose_json")
+                .addFormDataPart("model", GroqModels.resolve(groqModelProvider()))
+                .addFormDataPart("response_format", GroqModels.RESPONSE_FORMAT)
+                .addFormDataPart("timestamp_granularities[]", GroqModels.TIMESTAMP_GRANULARITY)
+                .addFormDataPart("temperature", GroqModels.TEMPERATURE)
                 .build()
 
             val request = Request.Builder()
-                .url(GROQ_TRANSCRIPTION_URL)
+                .url(GroqModels.TRANSCRIPTION_URL)
                 .header("Authorization", "Bearer $groqKey")
                 .post(requestBody)
                 .build()
@@ -333,89 +412,20 @@ class TranscriptionClient(
             return client.newCall(request).execute().use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IOException("Groq Whisper error ${response.code}: $responseBody")
+                    throw IOException(
+                        "Groq Whisper error ${response.code}: " +
+                            (GroqTranscription.errorMessage(responseBody) ?: responseBody)
+                    )
                 }
-                parseGroqSegments(responseBody)
+                GroqTranscription.parseSegments(responseBody)
             }
         } finally {
             extractedAudioFile?.delete()
         }
     }
 
-    private fun parseGroqSegments(jsonString: String): List<TranscribeItem> {
-        val root = JSONObject(jsonString)
-        val segmentsArray = root.optJSONArray("segments") ?: return emptyList()
-        val list = mutableListOf<TranscribeItem>()
-
-        for (i in 0 until segmentsArray.length()) {
-            val seg = segmentsArray.getJSONObject(i)
-            val start = seg.optDouble("start", 0.0)
-            val end = seg.optDouble("end", start + 2.0)
-            val text = seg.optString("text", "").trim()
-            if (text.isNotEmpty()) {
-                list.add(
-                    TranscribeItem(
-                        start = start,
-                        end = maxOf(end, start + 0.5),
-                        text = text,
-                        gender = if (i % 2 == 1) "male" else "female"
-                    )
-                )
-            }
-        }
-        return list.sortedBy { it.start }
-    }
-
-    private fun extractCandidateText(jsonString: String): String {
-        return try {
-            val root = JSONObject(jsonString)
-            val candidates = root.optJSONArray("candidates") ?: return ""
-            if (candidates.length() == 0) return ""
-            val first = candidates.getJSONObject(0)
-            val content = first.optJSONObject("content") ?: return ""
-            val parts = content.optJSONArray("parts") ?: return ""
-            val sb = StringBuilder()
-            for (i in 0 until parts.length()) {
-                sb.append(parts.getJSONObject(i).optString("text", ""))
-            }
-            sb.toString()
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun parseTranscribeJson(jsonText: String): List<TranscribeItem> {
-        val trimmed = jsonText.trim()
-        val arrayString = when {
-            trimmed.startsWith("[") -> trimmed
-            trimmed.contains("[") && trimmed.contains("]") -> {
-                val start = trimmed.indexOf("[")
-                val end = trimmed.lastIndexOf("]")
-                trimmed.substring(start, end + 1)
-            }
-            else -> return emptyList()
-        }
-
-        val jsonArray = JSONArray(arrayString)
-        val list = mutableListOf<TranscribeItem>()
-        for (i in 0 until jsonArray.length()) {
-            val obj = jsonArray.getJSONObject(i)
-            val start = obj.optDouble("start", 0.0)
-            val end = obj.optDouble("end", start + 2.0)
-            val text = obj.optString("text", "").trim()
-            val gender = if (obj.optString("gender", "female").equals("male", ignoreCase = true)) "male" else "female"
-            if (text.isNotEmpty()) {
-                list.add(TranscribeItem(start = start, end = maxOf(end, start + 0.5), text = text, gender = gender))
-            }
-        }
-        return list.sortedBy { it.start }
-    }
-
-    private fun apiErrorMessage(responseBody: String): String? = try {
-        JSONObject(responseBody).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
-    } catch (_: Exception) {
-        null
-    }
+    private fun Double.asDurationString(): String =
+        String.format(Locale.US, "%.3fs", max(0.0, this))
 
     private data class UploadedGeminiFile(
         val name: String,
@@ -440,11 +450,19 @@ class TranscriptionClient(
         private const val MAX_GROQ_AUDIO_FILE_BYTES = 24_000_000L
         private const val FILE_PROCESSING_TIMEOUT_MS = 15 * 60 * 1000L
         private const val FILE_PROCESSING_POLL_INTERVAL_MS = 2_000L
-        private const val GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-        private const val TRANSCRIPTION_PROMPT =
-            "Transcribe all spoken dialogue in the provided audio or video into subtitle segments. " +
-                "Return ONLY a JSON array of objects: [{\"start\": seconds(number), \"end\": seconds(number), " +
-                "\"text\": string, \"gender\": \"female\"|\"male\"}]. " +
-                "Keep each segment between 1 and 7 seconds, in the original spoken language, with accurate timestamps."
     }
+}
+
+/** Media duration from the file's metadata, or 0 when the platform cannot read it. */
+private fun readMediaDurationSeconds(file: File): Double = try {
+    val retriever = android.media.MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(file.absolutePath)
+        val raw = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+        (raw?.toDoubleOrNull() ?: 0.0) / 1000.0
+    } finally {
+        retriever.release()
+    }
+} catch (_: Throwable) {
+    0.0
 }
